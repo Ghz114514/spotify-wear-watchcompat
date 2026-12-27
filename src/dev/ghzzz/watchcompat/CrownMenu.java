@@ -30,6 +30,7 @@ final class CrownMenu extends XC_MethodHook {
     static final String PREF = "player_crown_paging";
     private final DexMatch.Menu menu;
     private final SharedPreferences prefs;
+    private final CrownPager pager;
     private final Method add, render;
     private final Class<?> item;
     private final Object content, unit;
@@ -45,23 +46,41 @@ final class CrownMenu extends XC_MethodHook {
     }
 
     static void install(Context context, ClassLoader loader, Class<?> main, DexMatch.Menu target) throws Exception {
-        CrownMenu menu = new CrownMenu(context, loader, target);
+        CrownMenu menu = new CrownMenu(context, loader, main, target);
         Method start = main.getMethod("onStart");
         Method motion = main.getMethod("dispatchGenericMotionEvent", android.view.MotionEvent.class);
+        Method touch = main.getMethod("dispatchTouchEvent", android.view.MotionEvent.class);
+        Method key = main.getMethod("dispatchKeyEvent", android.view.KeyEvent.class);
+        Method focus = main.getMethod("onWindowFocusChanged", boolean.class);
         XposedBridge.hookMethod(start, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam p) {
-                if (main.isInstance(p.thisObject) && !p.hasThrowable())
+                if (main.isInstance(p.thisObject) && !p.hasThrowable()) {
+                    menu.pager.reset();
                     menu.current = new WeakReference<>((Activity) p.thisObject);
+                }
             }
         });
-        XposedBridge.hookMethod(motion, new CrownPager(main, menu.prefs));
+        XC_MethodHook navigation = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam p) {
+                if (!main.isInstance(p.thisObject)) return;
+                if (p.args[0] instanceof android.view.MotionEvent
+                        && ((android.view.MotionEvent) p.args[0]).getActionMasked()
+                            != android.view.MotionEvent.ACTION_DOWN) return;
+                menu.pager.reset();
+            }
+        };
+        XposedBridge.hookMethod(touch, navigation);
+        XposedBridge.hookMethod(key, navigation);
+        XposedBridge.hookMethod(focus, navigation);
+        XposedBridge.hookMethod(motion, menu.pager);
         XposedBridge.hookMethod(menu.add, menu);
         Entry.log("crown=ready " + (menu.prefs.getBoolean(PREF, false) ? "paging" : "volume"));
     }
 
-    private CrownMenu(Context context, ClassLoader loader, DexMatch.Menu m) throws Exception {
+    private CrownMenu(Context context, ClassLoader loader, Class<?> main, DexMatch.Menu m) throws Exception {
         menu = m;
         prefs = context.getSharedPreferences("watchcompat_spotify", Context.MODE_PRIVATE);
+        pager = new CrownPager(main, prefs);
         item = Class.forName(m.item, false, loader);
         Class<?> list = Class.forName(m.list, false, loader);
         add = method(list, m.add, true);
@@ -217,6 +236,7 @@ final class CrownMenu extends XC_MethodHook {
             bottom.topMargin = h/25;
             root.addView(done, bottom);
             toggle.setOnCheckedChangeListener((v, enabled) -> {
+                pager.reset();
                 prefs.edit().putBoolean(PREF, enabled).apply();
                 Entry.log("crown=" + (enabled ? "paging" : "volume"));
             });

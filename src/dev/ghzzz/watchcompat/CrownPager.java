@@ -10,6 +10,7 @@ import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 import de.robv.android.xposed.XC_MethodHook;
+import java.lang.ref.WeakReference;
 import java.util.List;
 
 /** Only use the current Spotify window, synchronously, on a real rotary scroll. */
@@ -17,29 +18,64 @@ final class CrownPager extends XC_MethodHook {
     private final Class<?> main;
     private final SharedPreferences prefs;
     private final CrownGesture gesture = new CrownGesture();
+    private WeakReference<View> nativeRoot;
+    private AccessibilityNodeInfo nestedList;
+    private long lastNativeEvent;
     private boolean reported, loggedHome;
     CrownPager(Class<?> main, SharedPreferences prefs) {
         this.main = main;
         this.prefs = prefs;
     }
 
+    void reset() {
+        nativeRoot = null;
+        nestedList = null;
+        gesture.reset();
+    }
+
+    // A cached result may only pass input through. Never turn a page from a
+    // cached node. Re-read the full hierarchy for every possible Home exit.
+    private boolean stillNative(View root, float axis, long time) {
+        if (nativeRoot == null || nativeRoot.get() != root || time < lastNativeEvent
+                || time - lastNativeEvent > CrownGesture.TURN_GAP_MS) return false;
+        lastNativeEvent = time;
+        if (axis < 0 || nestedList == null) return true;
+        return nestedList.refresh() && nestedList.isScrollable() && Page.canGoBack(nestedList);
+    }
+
     @Override protected void beforeHookedMethod(MethodHookParam p) {
         if (!main.isInstance(p.thisObject) || !(p.args[0] instanceof MotionEvent)) return;
         MotionEvent event = (MotionEvent) p.args[0];
         if (event.getActionMasked() != MotionEvent.ACTION_SCROLL
-                || !event.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)
-                || !prefs.getBoolean(CrownMenu.PREF, false)) return;
+                || !event.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)) return;
+        if (!prefs.getBoolean(CrownMenu.PREF, false)) { reset(); return; }
         float axis = event.getAxisValue(MotionEvent.AXIS_SCROLL);
+        if (!Float.isFinite(axis) || axis == 0) return;
         Activity activity = (Activity) p.thisObject;
-        if (!activity.hasWindowFocus() || activity.isFinishing() || activity.isDestroyed()) return;
+        if (!activity.hasWindowFocus() || activity.isFinishing() || activity.isDestroyed()) { reset(); return; }
         long now = SystemClock.uptimeMillis();
         if (gesture.busy(now)) { p.setResult(true); return; }
         try {
             View root = activity.findViewById(android.R.id.content);
-            if (root == null || !root.isAttachedToWindow() || !root.isShown()) return;
+            if (root == null || !root.isAttachedToWindow() || !root.isShown()
+                    || root.getWidth() <= 0 || root.getHeight() <= 0) { reset(); return; }
+            long time = event.getEventTime();
+            if (stillNative(root, axis, time)) return;
+            nativeRoot = null;
+            nestedList = null;
             Page page = new Page(root, axis);
             boolean home = page.returnHome(axis);
-            if (!page.player() && !home) return;
+            if (!page.player() && !home) {
+                gesture.reset();
+                if (page.pager != null) {
+                    nativeRoot = new WeakReference<>(root);
+                    lastNativeEvent = time;
+                    // A verified non-Home top stays native until the next turn.
+                    if (page.list != null && (axis < 0 || page.canGoBack))
+                        nestedList = page.list;
+                }
+                return;
+            }
             if (home && !loggedHome) {
                 Entry.log("crown-home=top");
                 loggedHome = true;
@@ -54,6 +90,7 @@ final class CrownPager extends XC_MethodHook {
                 return;
             }
         } catch (RuntimeException | LinkageError failure) {
+            reset();
             if (!reported) Entry.problem("crown-page", failure);
             reported = true;
         }
@@ -94,6 +131,12 @@ final class CrownPager extends XC_MethodHook {
             return value != null && !label.isEmpty() && label.contentEquals(value);
         }
 
+        static boolean canGoBack(AccessibilityNodeInfo node) {
+            List<AccessibilityAction> actions = node.getActionList();
+            return actions.contains(AccessibilityAction.ACTION_SCROLL_BACKWARD)
+                    || actions.contains(AccessibilityAction.ACTION_SCROLL_UP);
+        }
+
         private void inspect(AccessibilityNodeInfo node, int depth) {
             if (depth > 24 || nodes++ >= 84) return;
             node.getBoundsInScreen(bounds);
@@ -104,8 +147,7 @@ final class CrownPager extends XC_MethodHook {
                     else {
                         list = node;
                         List<AccessibilityAction> actions = node.getActionList();
-                        canGoBack = actions.contains(AccessibilityAction.ACTION_SCROLL_BACKWARD)
-                                || actions.contains(AccessibilityAction.ACTION_SCROLL_UP);
+                        canGoBack = canGoBack(node);
                         canGoForward = actions.contains(AccessibilityAction.ACTION_SCROLL_FORWARD)
                                 || actions.contains(AccessibilityAction.ACTION_SCROLL_DOWN);
                         if (!towardsPlayer || canGoBack || !canGoForward) {
