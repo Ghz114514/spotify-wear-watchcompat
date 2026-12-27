@@ -1,0 +1,5 @@
+<resources>
+    <string-array name="scope" translatable="false">
+        <item>com.spotify.music</item>
+    </string-array>
+</resources>
